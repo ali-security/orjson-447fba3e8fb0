@@ -1,7 +1,5 @@
 name: stale
-on:
-  schedule:
-    - cron: '0 8 * * *'
+on: workflow_dispatch
 permissions:
   issues: write
   pull-requests: write

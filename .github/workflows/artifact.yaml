@@ -1,5 +1,11 @@
 name: artifact
-on: push
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "pytest node ids to run instead of the full test directory"
+        required: false
+        default: ""
 env:
   RUST_TOOLCHAIN: "nightly-2024-07-02"
   CARGO_UNSTABLE_SPARSE_REGISTRY: "true"
@@ -8,6 +14,7 @@ jobs:
 
   sdist:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
     env:
@@ -20,7 +27,7 @@ jobs:
 
     - uses: actions/checkout@v4
 
-    - run: python3 -m pip install --user --upgrade pip "maturin>=1,<2" wheel
+    - run: python3 -m pip install --user --upgrade pip "maturin==1.6.0" wheel
 
     - name: Vendor dependencies
       run: |
@@ -36,19 +43,25 @@ jobs:
       env:
         CARGO_NET_OFFLINE: "true"
 
-    - run: python3 -m pip install --user -r test/requirements.txt -r integration/requirements.txt mypy
+    - run: python3 -m pip install --user -r test/requirements.txt -r integration/requirements.txt mypy pandas
 
-    - run: pytest -s -rxX -v -n 2 test
+    - run: pytest -s -rsxX -v -n 2 ${{ inputs.test-filter || 'test' }}
       env:
         PYTHONMALLOC: "debug"
 
+    - name: skip report
+      run: python3 ci/skip_report.py
+
     - run: ./integration/run thread
+      if: inputs.test-filter == ''
     - run: ./integration/run http
+      if: inputs.test-filter == ''
     - run: ./integration/run init
+      if: inputs.test-filter == ''
     - run: ./integration/run typestubs
+      if: inputs.test-filter == ''
 
     - name: Store sdist
-      if: "startsWith(github.ref, 'refs/tags/')"
       uses: actions/upload-artifact@v4
       with:
         name: orjson_sdist
@@ -58,6 +71,7 @@ jobs:
 
   manylinux_2_17_amd64:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -95,9 +109,9 @@ jobs:
         mkdir .cargo
         cp ci/config.toml .cargo/config.toml
 
-        curl -LsSf https://astral.sh/uv/install.sh | sh
+        for attempt in 1 2 3 4 5; do curl -LsSf https://astral.sh/uv/0.2.18/install.sh | sh && break; sleep 20; done
         uv venv --python python${{ matrix.python.version }}
-        uv pip install --upgrade "maturin>=1,<2" -r test/requirements.txt -r integration/requirements.txt
+        uv pip install --upgrade "maturin==1.6.0" -r test/requirements.txt -r integration/requirements.txt pandas
 
     - name: maturin
       run: |
@@ -109,22 +123,27 @@ jobs:
           --target=x86_64-unknown-linux-gnu
         uv pip install target/wheels/orjson*.whl
 
-    - run: source .venv/bin/activate && pytest -s -rxX -v -n 2 test
+    - run: source .venv/bin/activate && pytest -s -rsxX -v -n 2 ${{ inputs.test-filter || 'test' }}
       env:
         PYTHONMALLOC: "debug"
 
+    - name: skip report
+      run: source .venv/bin/activate && python ci/skip_report.py
+
     - run: source .venv/bin/activate && ./integration/run thread
+      if: inputs.test-filter == ''
     - run: source .venv/bin/activate && ./integration/run http
+      if: inputs.test-filter == ''
     - run: source .venv/bin/activate && ./integration/run init
+      if: inputs.test-filter == ''
 
     - run: |
         source .venv/bin/activate
         uv pip install -U --pre "numpy>=2.0.0rc1"
-        pytest -s test/test_numpy.py
-      if: matrix.python.version != '3.8'
+        pytest -s -rsxX test/test_numpy.py
+      if: matrix.python.version != '3.8' && inputs.test-filter == ''
 
     - name: Store wheels
-      if: "startsWith(github.ref, 'refs/tags/')"
       uses: actions/upload-artifact@v4
       with:
         name: orjson_manylinux_2_17_amd64_${{ matrix.python.version }}
@@ -134,6 +153,7 @@ jobs:
 
   musllinux_1_2:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -171,6 +191,7 @@ jobs:
       with:
         rust-toolchain: nightly-2024-07-02
         rustup-components: rust-src
+        maturin-version: v1.6.0
         target: ${{ matrix.platform.target }}
         manylinux: musllinux_1_2
         args: --release --strip --out=dist --features=${{ matrix.platform.features }} -i python${{ matrix.python.version }}
@@ -185,21 +206,26 @@ jobs:
     - name: Test
       uses: addnab/docker-run-action@v3
       with:
-        image: quay.io/pypa/musllinux_1_2_${{ matrix.platform.arch }}:latest
+        image: quay.io/pypa/musllinux_1_2_${{ matrix.platform.arch }}:${{ matrix.python.version == '3.8' && '2026.05.02-2' || 'latest' }}
         options: -v ${{ github.workspace }}:/io -w /io
         run: |
           apk add tzdata
           sed -i '/^psutil/d' test/requirements.txt # missing 3.11, 3.12 wheels
           sed -i '/^numpy/d' test/requirements.txt
+          # pendulum 3.0.0's cp38 musllinux_1_1 wheel segfaults importing its own
+          # Rust extension (pendulum._pendulum, imported unguarded by pendulum/parser.py)
+          if [ "${{ matrix.python.version }}" = "3.8" ]; then sed -i '/^pendulum/d' test/requirements.txt; fi
 
           python${{ matrix.python.version }} -m venv venv
           venv/bin/pip install -U pip wheel
           venv/bin/pip install -r test/requirements.txt
           venv/bin/pip install orjson --no-index --find-links dist/ --force-reinstall
-          venv/bin/python -m pytest -s -rxX -v -n 2 test
+          venv/bin/python -m pytest -s -rsxX -v -n 2 ${{ inputs.test-filter || 'test' }}
+          status=$?
+          venv/bin/python ci/skip_report.py
+          exit $status
 
     - name: Store wheels
-      if: "startsWith(github.ref, 'refs/tags/')"
       uses: actions/upload-artifact@v4
       with:
         name: orjson_musllinux_1_2_${{ matrix.platform.arch }}_${{ matrix.python.version }}
@@ -209,6 +235,7 @@ jobs:
 
   manylinux_2_17_non_amd64:
     runs-on: ubuntu-22.04
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -226,6 +253,7 @@ jobs:
             features: 'no-panic,unstable-simd,yyjson',
             rustflags: '-Z mir-opt-level=4 -C lto=fat -D warnings',
             target: 'aarch64-unknown-linux-gnu',
+            cp38_image: 'ghcr.io/rust-cross/manylinux2014-cross@sha256:f66121856794a303c90c52974227d9fe074f4e9bb52575968e70385c84556031',
           },
           {
             arch: 'armv7',
@@ -233,6 +261,7 @@ jobs:
             features: 'no-panic,yyjson', # no SIMD
             rustflags: '-Z mir-opt-level=4 -C lto=fat -D warnings -C opt-level=s',
             target: 'armv7-unknown-linux-gnueabihf',
+            cp38_image: 'ghcr.io/rust-cross/manylinux2014-cross@sha256:12b7f1da1e8e04a38848659f3c3a2b2c77861c92af31c1bbfa483bd132895d64',
           },
           {
             arch: 'ppc64le',
@@ -240,6 +269,7 @@ jobs:
             features: 'no-panic,unstable-simd,yyjson',
             rustflags: '-Z mir-opt-level=4 -C lto=fat -D warnings',
             target: 'powerpc64le-unknown-linux-gnu',
+            cp38_image: 'ghcr.io/rust-cross/manylinux2014-cross@sha256:f6b3a58616a0a8c0a4f3f33d7738bbb0c72dd33ba4cf83503d6d04278da1a52a',
           },
           {
             arch: 's390x',
@@ -247,6 +277,7 @@ jobs:
             features: 'no-panic,yyjson',
             rustflags: '-Z mir-opt-level=4 -C lto=fat -D warnings -C target-cpu=z10',
             target: 's390x-unknown-linux-gnu',
+            cp38_image: 'ghcr.io/rust-cross/manylinux2014-cross@sha256:9444e66aeb8230799c12e895b381e1f664576df7a41b686cbf1a01fa13bf7cb0',
           },
         ]
     steps:
@@ -267,10 +298,12 @@ jobs:
         target: ${{ matrix.target.target }}
         rust-toolchain: nightly-2024-07-02
         rustup-components: rust-src
+        maturin-version: v1.6.0
         manylinux: auto
+        container: ${{ matrix.python.version == '3.8' && matrix.target.cp38_image || '' }}
         args: --release --strip --out=dist --features=${{ matrix.target.features }} -i python${{ matrix.python.version }}
 
-    - uses: uraimo/run-on-arch-action@v2
+    - uses: uraimo/run-on-arch-action@v3
       name: Test
       with:
         arch: ${{ matrix.target.arch }}
@@ -279,20 +312,28 @@ jobs:
         install: |
           export TZ=UTC
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y --no-install-recommends software-properties-common gpg gpg-agent curl
-          add-apt-repository ppa:deadsnakes/ppa
-          apt-get update
-          apt-get install -y python${{ matrix.python.version }}-dev python${{ matrix.python.version }}-venv
+          # QEMU user emulation intermittently segfaults in package post-install
+          # scripts (ldconfig, py_compile); finish configuration and retry.
+          retry() { for i in 1 2 3 4; do if "$@"; then return 0; fi; echo "retrying ($i): $*"; if dpkg --configure -a; then :; fi; done; return 1; }
+          retry apt-get update
+          retry apt-get install -y --no-install-recommends software-properties-common gpg gpg-agent curl
+          retry add-apt-repository -y ppa:deadsnakes/ppa
+          retry apt-get update
+          retry apt-get install -y python${{ matrix.python.version }}-dev python${{ matrix.python.version }}-venv
+          # cp38: arrow>=1.4 pulls backports.zoneinfo, which has no wheel for these arches and builds from source
+          retry apt-get install -y --no-install-recommends gcc libc6-dev
         run: |
-          python${{ matrix.python.version }} -m venv venv
+          # ensurepip intermittently crashes under QEMU emulation; retry venv creation
+          for attempt in 1 2 3; do rm -rf venv; python${{ matrix.python.version }} -m venv venv && break; done
           venv/bin/pip install -U pip wheel
           venv/bin/pip install -r test/requirements.txt
           venv/bin/pip install orjson --no-index --find-links dist/ --force-reinstall
-          venv/bin/python -m pytest -s -rxX -v -n 2 test
+          venv/bin/python -m pytest -s -rsxX -v -n 2 ${{ inputs.test-filter || 'test' }}
+          status=$?
+          venv/bin/python ci/skip_report.py
+          exit $status
 
     - name: Store wheels
-      if: "startsWith(github.ref, 'refs/tags/')"
       uses: actions/upload-artifact@v4
       with:
         name: orjson_manylinux_2_17_${{ matrix.target.arch }}_${{ matrix.python.version }}
@@ -301,7 +342,8 @@ jobs:
         retention-days: 1
 
   macos_universal2_aarch64:
-    runs-on: macos-14
+    runs-on: macos-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -317,7 +359,7 @@ jobs:
       CFLAGS_x86_64_apple_darwin: "-O2 -fstrict-aliasing -flto=full -march=x86-64-v2 -mtune=generic"
       CFLAGS_aarch64_apple_darwin: "-O2 -fstrict-aliasing -flto=full -mcpu=apple-m1 -mtune=generic"
       RUSTFLAGS: "-C lto=fat -Z mir-opt-level=4 -Z virtual-function-elimination -Z threads=3 -D warnings"
-      PATH: "/Users/runner/work/orjson/orjson/.venv/bin:/Users/runner/.cargo/bin:/usr/local/opt/curl/bin:/usr/local/bin:/usr/local/sbin:/Users/runner/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      PATH: "${{ github.workspace }}/.venv/bin:/Users/runner/.cargo/bin:/usr/local/opt/curl/bin:/usr/local/bin:/usr/local/sbin:/Users/runner/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     steps:
 
     - uses: actions/checkout@v4
@@ -325,6 +367,7 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: "${{ matrix.python.version }}"
+        cache: pip
 
     - uses: dtolnay/rust-toolchain@master
       with:
@@ -336,16 +379,16 @@ jobs:
       run: |
         cargo fetch --target aarch64-apple-darwin &
 
-        curl -LsSf https://astral.sh/uv/install.sh | sh
+        for attempt in 1 2 3 4 5; do curl -LsSf https://astral.sh/uv/0.2.18/install.sh | sh && break; sleep 20; done
         uv venv --python python${{ matrix.python.version }}
-        uv pip install --upgrade "maturin>=1,<2" -r test/requirements.txt -r integration/requirements.txt
+        uv pip install --upgrade "maturin==1.6.0" -r test/requirements.txt -r integration/requirements.txt
 
         mkdir .cargo
         cp ci/config.toml .cargo/config.toml
 
     - name: maturin
       run: |
-        PATH=$HOME/.cargo/bin:$PATH \
+        PATH=$(dirname "$(rustup which rustc)"):$HOME/.cargo/bin:$PATH \
         MACOSX_DEPLOYMENT_TARGET="${{ matrix.python.macosx_target }}" \
         PYO3_CROSS_LIB_DIR=$(python -c "import sysconfig;print(sysconfig.get_config_var('LIBDIR'))") \
         maturin build --release --strip \
@@ -354,16 +397,21 @@ jobs:
           --target=universal2-apple-darwin
         uv pip install target/wheels/orjson*.whl
 
-    - run: pytest -s -rxX -v -n 3 test
+    - run: pytest -s -rsxX -v -n 3 ${{ inputs.test-filter || 'test' }}
       env:
         PYTHONMALLOC: "debug"
 
+    - name: skip report
+      run: python ci/skip_report.py
+
     - run: source .venv/bin/activate && ./integration/run thread
+      if: inputs.test-filter == ''
     - run: source .venv/bin/activate && ./integration/run http
+      if: inputs.test-filter == ''
     - run: source .venv/bin/activate && ./integration/run init
+      if: inputs.test-filter == ''
 
     - name: Store wheels
-      if: "startsWith(github.ref, 'refs/tags/')"
       uses: actions/upload-artifact@v4
       with:
         name: orjson_universal2_aarch64_${{ matrix.python.version }}
@@ -372,7 +420,8 @@ jobs:
         retention-days: 1
 
   macos_universal2_amd64:
-    runs-on: macos-13
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -387,7 +436,7 @@ jobs:
       CFLAGS_x86_64_apple_darwin: "-O2 -fstrict-aliasing -flto=full -march=x86-64-v2 -mtune=generic"
       CFLAGS_aarch64_apple_darwin: "-O2 -fstrict-aliasing -flto=full -mcpu=apple-m1 -mtune=generic"
       RUSTFLAGS: "-C lto=fat -Z mir-opt-level=4 -Z virtual-function-elimination -Z threads=3 -D warnings"
-      PATH: "/Users/runner/work/orjson/orjson/.venv/bin:/Users/runner/.cargo/bin:/usr/local/opt/curl/bin:/usr/local/bin:/usr/local/sbin:/Users/runner/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      PATH: "${{ github.workspace }}/.venv/bin:/Users/runner/.cargo/bin:/usr/local/opt/curl/bin:/usr/local/bin:/usr/local/sbin:/Users/runner/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     steps:
 
     - uses: actions/checkout@v4
@@ -395,6 +444,7 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: "${{ matrix.python.version }}"
+        cache: pip
 
     - uses: dtolnay/rust-toolchain@master
       with:
@@ -406,16 +456,16 @@ jobs:
       run: |
         cargo fetch --target aarch64-apple-darwin &
 
-        curl -LsSf https://astral.sh/uv/install.sh | sh
+        for attempt in 1 2 3 4 5; do curl -LsSf https://astral.sh/uv/0.2.18/install.sh | sh && break; sleep 20; done
         uv venv --python python${{ matrix.python.version }}
-        uv pip install --upgrade "maturin>=1,<2" -r test/requirements.txt -r integration/requirements.txt
+        uv pip install --upgrade "maturin==1.6.0" -r test/requirements.txt -r integration/requirements.txt
 
         mkdir .cargo
         cp ci/config.toml .cargo/config.toml
 
     - name: maturin
       run: |
-        PATH=$HOME/.cargo/bin:$PATH \
+        PATH=$(dirname "$(rustup which rustc)"):$HOME/.cargo/bin:$PATH \
         MACOSX_DEPLOYMENT_TARGET="${{ matrix.python.macosx_target }}" \
         PYO3_CROSS_LIB_DIR=$(python -c "import sysconfig;print(sysconfig.get_config_var('LIBDIR'))") \
         maturin build --release --strip \
@@ -424,16 +474,21 @@ jobs:
           --target=universal2-apple-darwin
         uv pip install target/wheels/orjson*.whl
 
-    - run: pytest -s -rxX -v -n 3 test
+    - run: pytest -s -rsxX -v -n 3 ${{ inputs.test-filter || 'test' }}
       env:
         PYTHONMALLOC: "debug"
 
+    - name: skip report
+      run: python ci/skip_report.py
+
     - run: source .venv/bin/activate && ./integration/run thread
+      if: inputs.test-filter == ''
     - run: source .venv/bin/activate && ./integration/run http
+      if: inputs.test-filter == ''
     - run: source .venv/bin/activate && ./integration/run init
+      if: inputs.test-filter == ''
 
     - name: Store wheels
-      if: "startsWith(github.ref, 'refs/tags/')"
       uses: actions/upload-artifact@v4
       with:
         name: orjson_universal2_amd64_${{ matrix.python.version }}
@@ -441,33 +496,84 @@ jobs:
         overwrite: true
         retention-days: 1
 
-  pypi:
-    name: PyPI
-    runs-on: ubuntu-22.04
-    if: "startsWith(github.ref, 'refs/tags/')"
-    needs: [
-      sdist,
-      manylinux_2_17_amd64,
-      musllinux_1_2,
-      manylinux_2_17_non_amd64,
-      macos_universal2_aarch64,
-      macos_universal2_amd64,
-    ]
+  # Windows wheels: upstream builds these on Azure Pipelines
+  # (ci/azure-pipelines.yml + ci/azure-win.yml); same steps, run on GitHub Actions.
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # the published cp313 Windows wheels were built later with maturin 1.7.0
+        python: [
+          { version: '3.13', maturin: '1.7.0' },
+          { version: '3.12', maturin: '1.6.0' },
+          { version: '3.11', maturin: '1.6.0' },
+          { version: '3.10', maturin: '1.6.0' },
+          { version: '3.9', maturin: '1.6.0' },
+          { version: '3.8', maturin: '1.6.0' },
+        ]
+        platform:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: orjson_*
-          merge-multiple: true
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install pip "maturin>=1,<2"
-      - run: ls -1 .
-      - name: deploy wheel
-        run: maturin upload --skip-existing --username "$MATURIN_USERNAME" *.whl
-        env:
-          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
-      - name: deploy sdist
-        run: maturin upload --skip-existing --username "$MATURIN_USERNAME" *.tar.gz
-        env:
-          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      id: setup-python
+      with:
+        python-version: "${{ matrix.python.version }}"
+        architecture: "${{ matrix.platform.arch }}"
+        cache: pip
+
+    - name: rustup
+      shell: bash
+      run: |
+        rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rust-src --target ${{ matrix.platform.target }}
+        rustup default "${RUST_TOOLCHAIN}"
+        rustc -vV
+        mkdir .cargo
+        cp ci/config.toml .cargo/config.toml
+
+    - name: build dependencies
+      run: python -m pip install --upgrade pip "maturin==${{ matrix.python.maturin }}" wheel
+
+    - name: test dependencies
+      run: python -m pip install -r test\requirements.txt -r integration\requirements.txt
+
+    - name: build
+      run: maturin build --release --features=no-panic,unstable-simd,yyjson --strip --interpreter "${{ steps.setup-python.outputs.python-path }}" --target ${{ matrix.platform.target }}
+      env:
+        CFLAGS: "-Os -flto"
+        LDFLAGS: "-Wl,--as-needed"
+        RUSTFLAGS: "-C lto=fat -Z mir-opt-level=4 -Z virtual-function-elimination -D warnings"
+
+    - name: install
+      run: python -m pip install orjson --no-index --find-links=target\wheels
+
+    - name: pytest
+      run: python -m pytest -s -rsxX -v ${{ inputs.test-filter || 'test' }}
+      env:
+        PYTHONMALLOC: "debug"
+
+    - name: skip report
+      run: python ci\skip_report.py
+
+    - name: thread
+      if: inputs.test-filter == ''
+      run: python integration\thread
+
+    - name: init
+      if: inputs.test-filter == ''
+      run: python integration\init
+
+    - name: Store wheels
+      uses: actions/upload-artifact@v4
+      with:
+        name: orjson_windows_${{ matrix.platform.arch }}_${{ matrix.python.version }}
+        path: target/wheels
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 1
